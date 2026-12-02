@@ -15,8 +15,9 @@ using System.Threading.Tasks;
 namespace Odak;
 
 /// <summary>
-/// Downloads YouTube and Instagram links as MP3/MP4. Uses the open-source yt-dlp and ffmpeg;
-/// both are downloaded on first use from their official GitHub releases into %LOCALAPPDATA%\Spotlight\tools
+/// Downloads YouTube and Instagram links as MP3/MP4. Uses the open-source yt-dlp and ffmpeg, plus the
+/// Deno JavaScript runtime that yt-dlp needs to read YouTube's player;
+/// they are downloaded on first use from their official GitHub releases into %LOCALAPPDATA%\Spotlight\tools
 /// and checked against the SHA-256 checksums those releases publish before they are ever run.
 /// </summary>
 public static class Converter
@@ -25,6 +26,8 @@ public static class Converter
     private const string FfmpegUrl = "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
     private const string YtDlpSums = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
     private const string FfmpegSums = "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/checksums.sha256";
+    private const string DenoUrl = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip";
+    private const string DenoSum = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip.sha256sum";
 
     private static readonly HttpClient Http = CreateHttp();
     private static readonly SemaphoreSlim ToolsLock = new(1, 1);
@@ -33,6 +36,7 @@ public static class Converter
     private static string ToolsDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Spotlight", "tools");
     private static string YtDlp => Path.Combine(ToolsDir, "yt-dlp.exe");
     private static string Ffmpeg => Path.Combine(ToolsDir, "ffmpeg.exe");
+    private static string Deno => Path.Combine(ToolsDir, "deno.exe");
 
     public static string OutputDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "Spotlight");
 
@@ -59,6 +63,11 @@ public static class Converter
         var args = new List<string>
         {
             "--ignore-config", "--newline", "--no-playlist", "--no-mtime",
+            // --print switches yt-dlp to quiet mode, which hides the progress lines read below.
+            "--no-quiet", "--progress",
+            // The exe ignores PYTHONIOENCODING and would write the file path in the system code page,
+            // so a title with non-ASCII letters could not be found afterwards.
+            "--encoding", "utf-8",
             "--ffmpeg-location", ToolsDir,
             "-o", Path.Combine(OutputDir, "%(title).120B [%(id)s].%(ext)s"),
             "--print", "after_move:filepath", "--no-simulate",
@@ -69,6 +78,9 @@ public static class Converter
         else
             // H.264 + AAC is preferred so the file plays in any player.
             args.AddRange(new[] { "-f", "bv*[vcodec^=avc1]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b", "--merge-output-format", "mp4" });
+        // YouTube needs a JavaScript runtime; without one yt-dlp finds fewer formats or none.
+        if (File.Exists(Deno))
+            args.AddRange(new[] { "--js-runtimes", "deno:" + Deno });
         args.Add(url);
 
         var psi = new ProcessStartInfo(YtDlp)
@@ -109,7 +121,7 @@ public static class Converter
         return outputPath ?? OutputDir;
     }
 
-    /// <summary>Downloads yt-dlp and ffmpeg if missing; yt-dlp updates itself weekly (the sites change often).</summary>
+    /// <summary>Downloads yt-dlp, ffmpeg and Deno if missing; yt-dlp updates itself weekly (the sites change often).</summary>
     private static async Task EnsureToolsAsync(IProgress<(double, string)> progress, CancellationToken ct)
     {
         await ToolsLock.WaitAsync(ct);
@@ -119,7 +131,7 @@ public static class Converter
             if (!File.Exists(YtDlp))
             {
                 var sum = await ExpectedHashAsync(YtDlpSums, "yt-dlp.exe", ct);
-                await DownloadFileAsync(YtDlpUrl, YtDlp, sum, f => progress.Report((f * 0.2, L.T($"Downloading the converter (1/2)… {f * 100:0}%", $"Dönüştürücü indiriliyor (1/2)… %{f * 100:0}"))), ct);
+                await DownloadFileAsync(YtDlpUrl, YtDlp, sum, f => progress.Report((f * 0.15, L.T($"Downloading the converter (1/3)… {f * 100:0}%", $"Dönüştürücü indiriliyor (1/3)… %{f * 100:0}"))), ct);
             }
             else if (DateTime.Now - File.GetLastWriteTime(YtDlp) > TimeSpan.FromDays(7))
             {
@@ -138,8 +150,8 @@ public static class Converter
                 // Inside our own folder: a fixed name in the shared temp folder could be swapped before it is unpacked.
                 var zip = Path.Combine(ToolsDir, "ffmpeg.zip");
                 var sum = await ExpectedHashAsync(FfmpegSums, "ffmpeg-master-latest-win64-gpl.zip", ct);
-                await DownloadFileAsync(FfmpegUrl, zip, sum, f => progress.Report((0.2 + f * 0.6, L.T($"Downloading the audio/video component (2/2)… {f * 100:0}%", $"Ses/video bileşeni indiriliyor (2/2)… %{f * 100:0}"))), ct);
-                progress.Report((0.8, L.T("Installing components…", "Bileşenler kuruluyor…")));
+                await DownloadFileAsync(FfmpegUrl, zip, sum, f => progress.Report((0.15 + f * 0.55, L.T($"Downloading the audio/video component (2/3)… {f * 100:0}%", $"Ses/video bileşeni indiriliyor (2/3)… %{f * 100:0}"))), ct);
+                progress.Report((0.7, L.T("Installing components…", "Bileşenler kuruluyor…")));
                 await Task.Run(() =>
                 {
                     using var archive = ZipFile.OpenRead(zip);
@@ -153,8 +165,34 @@ public static class Converter
                 }, ct);
                 try { File.Delete(zip); } catch { }
             }
+
+            if (!File.Exists(Deno))
+            {
+                var zip = Path.Combine(ToolsDir, "deno.zip");
+                try
+                {
+                    var sum = await DenoHashAsync(ct);
+                    await DownloadFileAsync(DenoUrl, zip, sum, f => progress.Report((0.7 + f * 0.25, L.T($"Downloading the YouTube component (3/3)… {f * 100:0}%", $"YouTube bileşeni indiriliyor (3/3)… %{f * 100:0}"))), ct);
+                    await Task.Run(() =>
+                    {
+                        using var archive = ZipFile.OpenRead(zip);
+                        archive.GetEntry("deno.exe")?.ExtractToFile(Deno, true);
+                    }, ct);
+                }
+                catch (OperationCanceledException) { throw; }
+                catch { /* not fatal: yt-dlp still handles many links without it */ }
+                finally { try { File.Delete(zip); } catch { } }
+            }
         }
         finally { ToolsLock.Release(); }
+    }
+
+    /// <summary>Deno publishes its checksum as PowerShell's Get-FileHash output ("Hash : &lt;hex&gt;").</summary>
+    private static async Task<string> DenoHashAsync(CancellationToken ct)
+    {
+        var text = await Http.GetStringAsync(DenoSum, ct);
+        var m = Regex.Match(text, @"^\s*Hash\s*:\s*([0-9A-Fa-f]{64})\s*$", RegexOptions.Multiline);
+        return m.Success ? m.Groups[1].Value : throw new InvalidOperationException("No published checksum for Deno.");
     }
 
     /// <summary>Reads a tool's published checksum list ("&lt;hex&gt;  &lt;file name&gt;" lines).</summary>
